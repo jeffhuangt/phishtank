@@ -131,7 +131,9 @@ class AnalysisCache:
             raise
 
         async with self._lock:
-            self._cache.set(key, result)
+            # UNKNOWN means something went wrong, so let the next request retry.
+            if result.get("risk") != "UNKNOWN":
+                self._cache.set(key, result)
             self._inflight.pop(key, None)
             self.misses += 1
         if not fut.done():

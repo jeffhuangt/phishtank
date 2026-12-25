@@ -78,7 +78,7 @@ Keep visual_signals concise (2-6 items max). Examples of good signals:
 class GemmaVisionScore:
     """Parsed vision-only risk assessment from Gemma."""
 
-    score: int
+    score: int | None  # None means we could not read Gemma's reply
     summary: str
     visual_signals: list[str] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
@@ -249,14 +249,15 @@ def _parse_json_object(text: str) -> dict[str, Any]:
     return obj if isinstance(obj, dict) else {}
 
 
-def _build_score(parsed: dict[str, Any], *, raw: dict[str, Any]) -> GemmaVisionScore:
-    score_raw = parsed.get("score", 0)
+def read_score(value: Any) -> int | None:
+    """Turn an AI's score into 0-100, or None if it isn't a usable number."""
     try:
-        score = int(score_raw)
-    except (TypeError, ValueError):
-        score = 0
-    score = max(0, min(100, score))
+        return max(0, min(100, int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
+
+def _build_score(parsed: dict[str, Any], *, raw: dict[str, Any]) -> GemmaVisionScore:
     summary = parsed.get("summary") or ""
     if not isinstance(summary, str):
         summary = str(summary)
@@ -268,7 +269,7 @@ def _build_score(parsed: dict[str, Any], *, raw: dict[str, Any]) -> GemmaVisionS
         signals = [str(signals_raw)]
 
     return GemmaVisionScore(
-        score=score,
+        score=read_score(parsed.get("score")),
         summary=summary.strip(),
         visual_signals=signals,
         raw=raw,

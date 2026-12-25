@@ -18,11 +18,12 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from gemma_client import GemmaClient, GemmaVisionScore, ImageInput
+from gemma_client import GemmaClient, GemmaVisionScore, ImageInput, read_score
 from k2_client import K2Client
 
 
 VALID_RISK_LEVELS = ("LOW", "MEDIUM", "HIGH")
+UNKNOWN_EXPLANATION = "We could not fully check this link, so we can't say it is safe."
 
 
 @dataclass
@@ -104,6 +105,11 @@ def _summarize_sandbox_signals(
 
     trimmed: dict[str, Any] = dict(signals)
 
+    # K2 only reads text, and a popup's screenshot could overflow the prompt.
+    popups = trimmed.get("popups_detected")
+    if isinstance(popups, list):
+        trimmed["popups_detected"] = [_without_screenshot(p) for p in popups]
+
     requests = trimmed.get("network_requests")
     if isinstance(requests, list) and len(requests) > _MAX_NETWORK_REQUESTS_IN_PROMPT:
         kept = requests[:_MAX_NETWORK_REQUESTS_IN_PROMPT]
@@ -123,6 +129,14 @@ def _summarize_sandbox_signals(
         trimmed["link_targets_omitted"] = len(targets) - len(kept)
 
     return trimmed
+
+
+def _without_screenshot(popup: dict[str, Any]) -> dict[str, Any]:
+    child = popup.get("child_result")
+    if not child:
+        return popup
+    kept = {k: v for k, v in child.items() if k != "screenshot_b64"}
+    return {**popup, "child_result": kept}
 
 
 def _build_k2_prompt(
@@ -164,7 +178,8 @@ Score guidance:
 
 Treat the Gemma vision score as a strong prior but reason about the URL
 and any sandbox signals as well. If signals disagree, briefly acknowledge
-that in the explanation.
+that in the explanation. A Gemma score of null means the screenshot could
+not be assessed; it is not a sign that the page is safe.
 
 Pay particular attention to ``sandbox_signals.suspicious_links``: these
 are external ``<a href>`` targets the page links to that already tripped
@@ -203,12 +218,8 @@ def _build_unified_response(
     vision: GemmaVisionScore,
     parsed: dict[str, Any],
 ) -> UnifiedRiskResponse:
-    score_raw = parsed.get("score", vision.score)
-    try:
-        score = int(score_raw)
-    except (TypeError, ValueError):
-        score = vision.score
-    score = max(0, min(100, score))
+    k2_score = read_score(parsed.get("score"))
+    score = vision.score if k2_score is None else k2_score
 
     risk = parsed.get("risk")
     if not isinstance(risk, str) or risk.upper() not in VALID_RISK_LEVELS:
@@ -216,9 +227,15 @@ def _build_unified_response(
     else:
         risk = risk.upper()
 
+    # With an AI reply missing we can still warn, but never say "safe".
+    if risk == "LOW" and (k2_score is None or vision.score is None):
+        risk = "UNKNOWN"
+
     explanation = parsed.get("explanation") or vision.summary or ""
     if not isinstance(explanation, str):
         explanation = str(explanation)
+    if risk == "UNKNOWN":
+        explanation = UNKNOWN_EXPLANATION
 
     signals_raw = parsed.get("key_signals") or []
     if isinstance(signals_raw, list):
@@ -229,14 +246,16 @@ def _build_unified_response(
     return UnifiedRiskResponse(
         url=url,
         risk=risk,
-        score=score,
+        score=score or 0,  # always a number; risk says whether to trust it
         explanation=explanation.strip(),
         key_signals=signals,
         gemma_vision=vision,
     )
 
 
-def _risk_from_score(score: int) -> str:
+def _risk_from_score(score: int | None) -> str:
+    if score is None:
+        return "UNKNOWN"
     if score >= 70:
         return "HIGH"
     if score >= 30:
