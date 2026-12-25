@@ -97,6 +97,8 @@ async function kickoffAnalysis(
 
   try {
     const result = await promise;
+    // The check failed, so let the next hover retry.
+    if (result.risk === "UNKNOWN") resultByUrl.delete(url);
     resolvedByUrl.set(url, result);
     callbacks.onResult(result);
   } catch (err) {

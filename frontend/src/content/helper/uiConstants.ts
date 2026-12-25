@@ -14,3 +14,4 @@ export const RISK_ATTR = "data-ai-risk";
 export const RISK_LOW = "low";
 export const RISK_MEDIUM = "medium";
 export const RISK_HIGH = "high";
+export const RISK_UNKNOWN = "unknown";

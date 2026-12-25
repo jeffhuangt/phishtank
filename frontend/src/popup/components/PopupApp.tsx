@@ -36,11 +36,12 @@ export function getPopupMarkup(): string {
                 <div id="safetyDonut" class="safety-donut" aria-label="Safety distribution donut"></div>
               </div>
               <div class="metrics">
-                <div class="metric"><div class="metric-label">Red (67-100)</div><div id="redCount" class="metric-value metric-red">0</div></div>
-                <div class="metric"><div class="metric-label">Yellow (34-66)</div><div id="yellowCount" class="metric-value metric-yellow">0</div></div>
-                <div class="metric"><div class="metric-label">Green (0-33)</div><div id="greenCount" class="metric-value metric-green">0</div></div>
+                <div class="metric"><div class="metric-label">High risk</div><div id="redCount" class="metric-value metric-red">0</div></div>
+                <div class="metric"><div class="metric-label">Medium risk</div><div id="yellowCount" class="metric-value metric-yellow">0</div></div>
+                <div class="metric"><div class="metric-label">Low risk</div><div id="greenCount" class="metric-value metric-green">0</div></div>
+                <div class="metric"><div class="metric-label">Unknown</div><div id="unknownCount" class="metric-value metric-unknown">0</div></div>
                 <div class="metric"><div class="metric-label">Total</div><div id="totalCount" class="metric-value">0</div></div>
-                <div class="metric metric-wide"><div class="metric-label">Avg Score</div><div id="avgScore" class="metric-value">—</div></div>
+                <div class="metric"><div class="metric-label">Avg Score</div><div id="avgScore" class="metric-value">—</div></div>
               </div>
             </div>
             <div id="explanationText" class="explanation-box">Waiting for analysis summary...</div>

@@ -11,8 +11,11 @@ type DomSignals = {
   suspicious_keywords: string[];
 };
 
+type Risk = "LOW" | "MEDIUM" | "HIGH" | "UNKNOWN";
+
 type AnalyzedResult = {
   url: string;
+  risk: Risk;
   score: number;
   explanation?: string;
 };
@@ -38,6 +41,7 @@ type TabResultsResponse = {
 
 type LinkAnalysisItem = {
   url: string;
+  risk: Risk;
   rating: number;
   explanation: string;
 };
@@ -55,7 +59,7 @@ type LiveUpdate = {
   type: "TAB_UPDATE";
   tabId: number;
   pageUrl: string;
-  data: { url: string; score: number; explanation?: string };
+  data: AnalyzedResult;
 };
 
 function mergeLiveResult(data: LiveUpdate["data"]): void {
@@ -63,6 +67,7 @@ function mergeLiveResult(data: LiveUpdate["data"]): void {
   const idx = currentSummary.analyzedResults.findIndex((r) => r.url === data.url);
   const next: AnalyzedResult = {
     url: data.url,
+    risk: data.risk,
     score: data.score,
     explanation: data.explanation,
   };
@@ -102,6 +107,7 @@ const safetyDonutEl = document.getElementById("safetyDonut");
 const redCountEl = document.getElementById("redCount");
 const yellowCountEl = document.getElementById("yellowCount");
 const greenCountEl = document.getElementById("greenCount");
+const unknownCountEl = document.getElementById("unknownCount");
 const totalCountEl = document.getElementById("totalCount");
 const totalCountChipEl = document.getElementById("totalCountChip");
 const avgScoreEl = document.getElementById("avgScore");
@@ -114,7 +120,6 @@ const hasPasswordFormEl = document.getElementById("hasPasswordForm");
 const suspiciousKeywordsEl = document.getElementById("suspiciousKeywords");
 
 function scoreToRating(score: number): number {
-  // Keep popup bucket math aligned with content hover risk classification.
   return Math.max(0, Math.min(100, Math.round(score)));
 }
 
@@ -167,32 +172,38 @@ function setAnalyzingTextAnimation(): void {
   }, 700);
 }
 
-function getBucketCounts(items: LinkAnalysisItem[]): { red: number; yellow: number; green: number; total: number } {
+function getBucketCounts(items: LinkAnalysisItem[]): { red: number; yellow: number; green: number; unknown: number; total: number } {
   let red = 0;
   let yellow = 0;
   let green = 0;
+  let unknown = 0;
 
-  items.forEach(({ rating }) => {
-    if (rating >= 67) {
+  // Use the backend's verdict, so the dashboard always matches the link's color.
+  items.forEach(({ risk }) => {
+    if (risk === "HIGH") {
       red += 1;
-    } else if (rating >= 34) {
+    } else if (risk === "MEDIUM") {
       yellow += 1;
-    } else {
+    } else if (risk === "LOW") {
       green += 1;
+    } else {
+      unknown += 1;
     }
   });
 
-  return { red, yellow, green, total: items.length };
+  return { red, yellow, green, unknown, total: items.length };
 }
 
 function buildAvgScore(items: LinkAnalysisItem[]): string {
-  if (items.length === 0) return "—";
-  const avg = items.reduce((sum, i) => sum + i.rating, 0) / items.length;
+  const scored = items.filter((item) => item.risk !== "UNKNOWN");
+  if (scored.length === 0) return "—";
+  const avg = scored.reduce((sum, i) => sum + i.rating, 0) / scored.length;
   return `${avg.toFixed(1)} / 100`;
 }
 
-function buildExplanation(red: number, yellow: number, green: number, total: number): string {
+function buildExplanation(red: number, yellow: number, green: number, unknown: number, total: number): string {
   if (total === 0) return "No links have been analyzed yet. Hover over links on the page to start.";
+  if (unknown > 0 && unknown >= Math.max(red, yellow, green)) return "Many links could not be fully checked. Unknown does not mean safe. Hover over them again to retry.";
   if (red >= yellow && red >= green) return "Most analyzed links fall into the high-risk bucket. Review red-rated links first and avoid interacting with suspicious destinations.";
   if (yellow >= red && yellow >= green) return "Most analyzed links are medium risk. Proceed with caution and prioritize deeper checks on yellow-rated links.";
   return "Most analyzed links are low risk. Continue monitoring for changes and periodically review newly discovered links.";
@@ -215,7 +226,8 @@ function renderDonut(red: number, yellow: number, green: number, total: number):
   safetyDonutEl.style.background = `conic-gradient(
     var(--coral) 0turn ${redPct}turn,
     #e8a90e ${redPct}turn ${yellowEnd}turn,
-    var(--teal) ${yellowEnd}turn ${greenEnd}turn
+    var(--teal) ${yellowEnd}turn ${greenEnd}turn,
+    #9ca3af ${greenEnd}turn 1turn
   )`;
 }
 
@@ -236,7 +248,8 @@ function renderTable(items: LinkAnalysisItem[]): void {
 
   linkTableEl.innerHTML = items
     .map((item) => {
-      const chipClass = item.rating >= 67 ? "danger" : item.rating >= 34 ? "warn" : "live";
+      const chipClass = { HIGH: "danger", MEDIUM: "warn", LOW: "live", UNKNOWN: "unknown" }[item.risk] ?? "unknown";
+      const chipText = item.risk === "UNKNOWN" ? "Unknown" : `${item.rating}/100`;
       const isExpanded = expandedLinkUrl === item.url;
       const toggleLabel = isExpanded ? "Hide reason" : "View reason";
       const safeUrl = escapeHtml(item.url);
@@ -245,7 +258,7 @@ function renderTable(items: LinkAnalysisItem[]): void {
         <div class="item ${isExpanded ? "is-expanded" : ""}" data-link-url="${safeUrl}">
           <div class="item-row">
             <span class="item-url mono" title="${safeUrl}">${safeUrl}</span>
-            <span class="chip ${chipClass}">${item.rating}/100</span>
+            <span class="chip ${chipClass}">${chipText}</span>
           </div>
           <button type="button" class="item-toggle">${toggleLabel}</button>
           <div class="item-reason">${safeExplanation}</div>
@@ -368,11 +381,12 @@ function renderDashboard(state: BubbleState, summary: PageSummary): void {
 
   const items: LinkAnalysisItem[] = summary.analyzedResults.map((r) => ({
     url: r.url,
+    risk: r.risk,
     rating: scoreToRating(r.score),
     explanation: r.explanation ?? "No reason provided.",
   }));
 
-  const { red, yellow, green, total } = getBucketCounts(items);
+  const { red, yellow, green, unknown, total } = getBucketCounts(items);
 
   if (statusChipEl) {
     statusChipEl.textContent = state;
@@ -383,10 +397,11 @@ function renderDashboard(state: BubbleState, summary: PageSummary): void {
   if (redCountEl) redCountEl.textContent = String(red);
   if (yellowCountEl) yellowCountEl.textContent = String(yellow);
   if (greenCountEl) greenCountEl.textContent = String(green);
+  if (unknownCountEl) unknownCountEl.textContent = String(unknown);
   if (totalCountEl) totalCountEl.textContent = String(total);
   if (totalCountChipEl) totalCountChipEl.textContent = `${total} analyzed`;
   if (avgScoreEl) avgScoreEl.textContent = buildAvgScore(items);
-  if (explanationTextEl) explanationTextEl.textContent = buildExplanation(red, yellow, green, total);
+  if (explanationTextEl) explanationTextEl.textContent = buildExplanation(red, yellow, green, unknown, total);
 
   renderDonut(red, yellow, green, total);
   renderTable(items);

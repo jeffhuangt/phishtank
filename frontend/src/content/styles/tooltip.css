@@ -35,6 +35,11 @@
   border: 1px solid rgba(239, 68, 68, 0.85);
 }
 
+.ai-safe-link-tooltip.is-risk-unknown {
+  background: linear-gradient(to right, rgba(55, 65, 81, 0.96), rgba(75, 85, 99, 0.92));
+  border: 1px solid rgba(156, 163, 175, 0.85);
+}
+
 .ai-safe-link-tooltip.is-visible {
   opacity: 1;
 }

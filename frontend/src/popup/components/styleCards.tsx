@@ -89,6 +89,7 @@ export const styleCards = `
 .metric-value.metric-red { color: var(--coral); }
 .metric-value.metric-yellow { color: #e8a90e; }
 .metric-value.metric-green { color: var(--teal); }
+.metric-value.metric-unknown { color: #6b7280; }
 .explanation-box {
   margin-top: 10px; background: rgba(255,255,255,0.7); border: 1px solid var(--border);
   border-radius: 10px; padding: 10px; font-size: 12px; line-height: 1.45; color: var(--muted);

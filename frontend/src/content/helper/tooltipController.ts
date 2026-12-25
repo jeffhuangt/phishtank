@@ -4,6 +4,7 @@ import {
   RISK_HIGH,
   RISK_LOW,
   RISK_MEDIUM,
+  RISK_UNKNOWN,
   TOOLTIP_ANALYZING_CLASS,
   TOOLTIP_ATTR,
   TOOLTIP_GAP_PX,
@@ -60,7 +61,7 @@ export function showTooltip(link: HTMLAnchorElement): void {
 
   const tooltip = ensureTooltipElement();
   tooltip.textContent = text;
-  tooltip.classList.remove("is-risk-low", "is-risk-medium", "is-risk-high");
+  tooltip.classList.remove("is-risk-low", "is-risk-medium", "is-risk-high", "is-risk-unknown");
   const risk = link.getAttribute(RISK_ATTR);
   if (risk === RISK_LOW) {
     tooltip.classList.add("is-risk-low");
@@ -68,6 +69,8 @@ export function showTooltip(link: HTMLAnchorElement): void {
     tooltip.classList.add("is-risk-medium");
   } else if (risk === RISK_HIGH) {
     tooltip.classList.add("is-risk-high");
+  } else if (risk === RISK_UNKNOWN) {
+    tooltip.classList.add("is-risk-unknown");
   }
   if (getBubbleState() === "analyzing") {
     tooltip.classList.add(TOOLTIP_ANALYZING_CLASS);

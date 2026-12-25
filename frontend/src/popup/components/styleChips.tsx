@@ -10,5 +10,6 @@ export const styleChips = `
 }
 .chip.live { color: var(--teal); background: var(--teal-light); border: 1px solid var(--teal-border); }
 .chip.warn { color: var(--coral); background: var(--coral-light); border: 1px solid var(--coral-border); }
+.chip.unknown { color: #4b5563; background: #e5e7eb; border: 1px solid #9ca3af; }
 .chip.danger { color: #fff; background: var(--coral); border: 1px solid rgba(232, 71, 47, 0.55); }
 `;

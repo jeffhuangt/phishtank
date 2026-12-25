@@ -5,6 +5,7 @@ import {
   RISK_HIGH,
   RISK_LOW,
   RISK_MEDIUM,
+  RISK_UNKNOWN,
   TOOLTIP_ATTR,
 } from "./uiConstants";
 
@@ -14,10 +15,8 @@ export function riskClass(result: LinkAnalysisResult): string {
   if (result.risk === "HIGH") return RISK_HIGH;
   if (result.risk === "MEDIUM") return RISK_MEDIUM;
   if (result.risk === "LOW") return RISK_LOW;
-  // Fallback: score is 0–100 where higher = more risky.
-  if (result.score >= 67) return RISK_HIGH;
-  if (result.score >= 34) return RISK_MEDIUM;
-  return RISK_LOW;
+  // Never fall back to "low": a failed check has a score of 0.
+  return RISK_UNKNOWN;
 }
 
 export function applyResultToLink(

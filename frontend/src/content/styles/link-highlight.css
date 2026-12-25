@@ -34,3 +34,4 @@
 .ai-safe-link-highlight[data-ai-risk="low"] { --risk-color: #22c55e; }
 .ai-safe-link-highlight[data-ai-risk="medium"] { --risk-color: #f5b301; }
 .ai-safe-link-highlight[data-ai-risk="high"] { --risk-color: #ef4444; }
+.ai-safe-link-highlight[data-ai-risk="unknown"] { --risk-color: #6b7280; }
