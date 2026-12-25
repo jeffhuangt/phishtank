@@ -7,13 +7,12 @@ name = "ai-safe-link-backend"
 version = "0.1.0"
 description = "Backend scaffold for PhishTank Sandbox orchestration."
 readme = "README.md"
-# 3.10 to match the Microsoft Playwright Docker base image
-# (mcr.microsoft.com/playwright/python:v1.58.0-noble ships Python 3.10).
+# playwright must match the version in the Dockerfile, which ships its browser.
 requires-python = ">=3.10"
 dependencies = [
   "fastapi>=0.115.0",
   "uvicorn[standard]>=0.30.0",
-  "playwright>=1.47.0",
+  "playwright==1.58.0",
   "httpx>=0.27.0",
   "python-dotenv>=1.0.1",
 ]

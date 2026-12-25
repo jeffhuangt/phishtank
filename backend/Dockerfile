@@ -8,10 +8,14 @@ FROM mcr.microsoft.com/playwright/python:v1.58.0-noble
 #                           docker process sees worker output without
 #                           waiting for buffering.
 # PYTHONDONTWRITEBYTECODE=1 -> no .pyc clutter in the read-only image.
+# CHROMIUM_SANDBOX=0     -> Chromium can't start its own sandbox once Docker
+#                           has dropped every privilege; the container does
+#                           that job instead.
 # PYTHONPATH points at our /src so `from sandbox import ...` works.
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONPATH="/home/pwuser/app/src"
+    PYTHONPATH="/home/pwuser/app/src" \
+    CHROMIUM_SANDBOX=0
 
 WORKDIR /home/pwuser/app
 

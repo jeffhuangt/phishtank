@@ -12,13 +12,10 @@ captures do not pay the ~2s relaunch cost. Each capture uses a fresh
 ``BrowserContext`` so cookies / localStorage / service workers cannot leak
 between URLs. Concurrent captures are bounded by an ``asyncio.Semaphore``.
 
-The richer ``capture()`` is the canonical entry point. ``capture_screenshot()``
-is a back-compat helper that returns only the PNG bytes for callers that
-already had a ``bytes`` interface.
+Every connection goes through ``safe_proxy``, which blocks private addresses.
 
-Run as a script for a smoke test. The CLI deliberately matches the wire
-format the future sandbox container will use: a single ``SandboxResult``
-JSON object on stdout, status messages on stderr.
+Run as a script for a smoke test. It prints the same ``SandboxResult`` JSON
+as the sandbox container (``worker.py``).
 
     python src/sandbox.py https://example.com
     python src/sandbox.py https://example.com --out /tmp/out.png
@@ -31,12 +28,11 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import TypedDict
 from urllib.parse import urlparse
-
-logger = logging.getLogger(__name__)
 
 from playwright.async_api import (
     Browser,
@@ -46,10 +42,13 @@ from playwright.async_api import (
     Page,
     Playwright,
     Request,
-    Response,
     TimeoutError as PlaywrightTimeoutError,
     async_playwright,
 )
+
+from safe_proxy import start_proxy
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_TIMEOUT_MS = 12_000
@@ -57,6 +56,9 @@ DEFAULT_VIEWPORT: tuple[int, int] = (1280, 800)
 DEFAULT_SETTLE_MS = 1_000
 MAX_STORED_REQUESTS = 150
 MAX_POPUP_DEPTH = 1
+MAX_POPUPS = 3  # a page could open hundreds
+MAX_CAPTURE_S = 30  # for the whole capture, in case a page freezes the browser
+MAX_URL_CHARS = 500  # longer ones are cut, so a page can't flood the AI prompt
 MAX_CONCURRENT_BROWSERS = 5
 
 # Caps for link enumeration. We only score external links (different host
@@ -98,17 +100,21 @@ _BRAND_KEYWORDS = frozenset({
     "binance", "metamask",
 })
 
+# Characters that are often swapped to imitate a brand, as in paypa1 or rnicrosoft.
+_LOOKALIKES = (("0", "o"), ("1", "l"), ("3", "e"), ("5", "s"), ("rn", "m"), ("vv", "w"))
+
+# In names like google.co.uk, the ending is "co.uk" rather than just "uk".
+_SECOND_LEVEL = frozenset({"co", "com", "org", "net", "gov", "ac", "edu"})
+
 
 class RequestInfo(TypedDict):
     url: str
     resource_type: str
-    status: int | None
 
 
 class DownloadInfo(TypedDict):
     filename: str
     url: str
-    mime_type: str | None
 
 
 class PopupInfo(TypedDict):
@@ -128,7 +134,8 @@ class LinkInfo(TypedDict):
 class SandboxResult(TypedDict):
     url: str
     final_url: str
-    redirect_chain: list[str]
+    address_checks: list[LinkInfo]  # the link itself, and where it ended up
+    redirect_chain: list[str]  # every page address visited, in order
     screenshot_b64: str | None
     page_title: str
     downloads_detected: list[DownloadInfo]
@@ -147,41 +154,39 @@ class CaptureError(Exception):
     """Raised when the sandbox cannot produce any usable screenshot for a URL."""
 
 
-class _SkipExpectDownload(Exception):
-    """Sentinel raised inside ``page.expect_download`` to short-circuit its
-    blocking ``__aexit__`` once we've already inspected the future."""
-
-
 _playwright: Playwright | None = None
 _browser: Browser | None = None
+_proxy: asyncio.Server | None = None
 _browser_lock = asyncio.Lock()
 _concurrency = asyncio.Semaphore(MAX_CONCURRENT_BROWSERS)
 
 
 async def _get_browser() -> Browser:
     """Return the cached Chromium browser, lazily launching it on first use."""
-    global _playwright, _browser
+    global _playwright, _browser, _proxy
     async with _browser_lock:
         if _browser is not None and _browser.is_connected():
             return _browser
         logger.info("launching Playwright Chromium (headless)")
         if _playwright is None:
             _playwright = await async_playwright().start()
-        _browser = await _playwright.chromium.launch(headless=True)
+        if _proxy is None:
+            _proxy = await start_proxy()
+        port = _proxy.sockets[0].getsockname()[1]
+        _browser = await _playwright.chromium.launch(
+            headless=True,
+            proxy={"server": f"socks5://127.0.0.1:{port}"},
+            # Playwright turns Chromium's own sandbox off unless we ask for it.
+            # Our Docker image sets this to 0: the container is the sandbox there.
+            chromium_sandbox=os.getenv("CHROMIUM_SANDBOX", "1") == "1",
+        )
         logger.info("Playwright Chromium started")
     return _browser
 
 
-async def _silent_cancel(download: Download) -> None:
-    try:
-        await download.cancel()
-    except PlaywrightError:
-        pass
-
-
 async def shutdown_browser() -> None:
     """Close the cached browser + Playwright. Safe to call multiple times."""
-    global _playwright, _browser
+    global _playwright, _browser, _proxy
     async with _browser_lock:
         if _browser is not None:
             try:
@@ -195,6 +200,9 @@ async def shutdown_browser() -> None:
             except Exception:  # noqa: BLE001
                 pass
             _playwright = None
+        if _proxy is not None:
+            _proxy.close()
+            _proxy = None
 
 
 async def capture(
@@ -210,33 +218,22 @@ async def capture(
     is held only by top-level callers; popup recursion calls ``_capture_impl``
     directly to avoid self-deadlock.
     """
+    if urlparse(url).scheme not in ("http", "https"):
+        raise CaptureError("only http and https links can be checked")
     async with _concurrency:
-        return await _capture_impl(
-            url,
-            depth=0,
-            timeout_ms=timeout_ms,
-            viewport=viewport,
-            settle_ms=settle_ms,
-        )
-
-
-async def capture_screenshot(
-    url: str,
-    *,
-    timeout_ms: int = DEFAULT_TIMEOUT_MS,
-    viewport: tuple[int, int] = DEFAULT_VIEWPORT,
-    settle_ms: int = DEFAULT_SETTLE_MS,
-) -> bytes:
-    """Back-compat helper: return only the PNG bytes from a capture()."""
-    result = await capture(
-        url, timeout_ms=timeout_ms, viewport=viewport, settle_ms=settle_ms
-    )
-    encoded = result.get("screenshot_b64")
-    if not encoded:
-        raise CaptureError(
-            result.get("error") or f"sandbox produced no screenshot for {url}"
-        )
-    return base64.b64decode(encoded)
+        try:
+            return await asyncio.wait_for(
+                _capture_impl(
+                    url,
+                    depth=0,
+                    timeout_ms=timeout_ms,
+                    viewport=viewport,
+                    settle_ms=settle_ms,
+                ),
+                MAX_CAPTURE_S,
+            )
+        except asyncio.TimeoutError:
+            raise CaptureError("the page took too long to check") from None
 
 
 async def _capture_impl(
@@ -247,8 +244,7 @@ async def _capture_impl(
     viewport: tuple[int, int],
     settle_ms: int,
 ) -> SandboxResult:
-    response_urls: list[str] = []
-    response_statuses: dict[str, int] = {}
+    redirect_chain: list[str] = []
     raw_requests: list[tuple[str, str]] = []
     num_requests_total = 0
     downloads: list[DownloadInfo] = []
@@ -267,7 +263,7 @@ async def _capture_impl(
     width, height = viewport
     context = await browser.new_context(
         viewport={"width": width, "height": height},
-        accept_downloads=True,
+        accept_downloads=False,  # we note downloads but never save them
     )
 
     def on_new_page(page: Page) -> None:
@@ -276,27 +272,28 @@ async def _capture_impl(
     try:
         page = await context.new_page()
 
-        # Register popup listener *after* opening the main page so the
-        # explicit context.new_page() above doesn't show up as a phantom
-        # "new_tab" popup. Real popups (window.open, target=_blank) fire
-        # only after page activity begins below.
-        #
-        # NOTE on downloads: we deliberately do NOT use context.on("download",
-        # ...). In Playwright Python 1.58 that bare listener does not fire
-        # reliably for either navigation-initiated downloads (goto raises
-        # "Download is starting" before the event drains) or post-load
-        # downloads. page.expect_download() wrapping the navigation+settle
-        # window does work, so we use that pattern below.
+        # Register the popup listener after opening the main page, so the main
+        # page doesn't count as a popup.
         context.on("page", on_new_page)
-
-        def on_response(response: Response) -> None:
-            response_urls.append(response.url)
-            response_statuses[response.url] = response.status
 
         def on_request(request: Request) -> None:
             nonlocal num_requests_total
             num_requests_total += 1
-            raw_requests.append((request.url, request.resource_type))
+            # Skip data: and blob: URLs. They never touch the network.
+            if not request.url.startswith(("http://", "https://")):
+                return
+            raw_requests.append((request.url[:MAX_URL_CHARS], request.resource_type))
+            # Redirects show up as new navigations of the main page.
+            if request.is_navigation_request() and request.frame == page.main_frame:
+                redirect_chain.append(request.url[:MAX_URL_CHARS])
+
+        def on_download(download: Download) -> None:
+            downloads.append(
+                DownloadInfo(
+                    filename=download.suggested_filename[:MAX_URL_CHARS],
+                    url=download.url[:MAX_URL_CHARS],
+                )
+            )
 
         async def on_dialog(dialog: Dialog) -> None:
             dialog_popups.append(
@@ -312,88 +309,29 @@ async def _capture_impl(
             except PlaywrightError:
                 pass
 
-        page.on("response", on_response)
         page.on("request", on_request)
         page.on("dialog", on_dialog)
-
-        # Wrap navigation+settle in expect_download so any download
-        # triggered in that window is captured. page.expect_download is
-        # the only mechanism that reliably delivers download events in
-        # Playwright Python 1.58 — bare context.on("download", ...) does
-        # not fire for either navigation-initiated or click-triggered
-        # downloads in this version.
-        #
-        # AsyncEventContextManager.__aexit__ awaits the underlying future
-        # for the full timeout when no event arrives, which would add
-        # seconds of latency to every normal-page capture. We sidestep
-        # that by raising a sentinel inside the with-block: __aexit__
-        # cancels the future and returns immediately. We grab the
-        # result first via asyncio.shield so cancellation doesn't kill
-        # our read.
-        captured_download: Download | None = None
-        download_window_ms = timeout_ms + settle_ms + 1000
+        page.on("download", on_download)
 
         try:
-            async with page.expect_download(timeout=download_window_ms) as dl_info:
-                try:
-                    await page.goto(
-                        url, wait_until="domcontentloaded", timeout=timeout_ms
-                    )
-                    if settle_ms > 0:
-                        await page.wait_for_timeout(settle_ms)
-                    screenshot_bytes = await page.screenshot(
-                        type="png", full_page=False
-                    )
-                    screenshot_b64 = base64.b64encode(screenshot_bytes).decode()
-                    final_url = page.url
-                    try:
-                        page_title = await page.title()
-                    except PlaywrightError:
-                        page_title = ""
-                    try:
-                        raw_hrefs = await page.eval_on_selector_all(
-                            "a[href]", "els => els.map(e => e.href)"
-                        )
-                        if not isinstance(raw_hrefs, list):
-                            raw_hrefs = []
-                    except PlaywrightError:
-                        raw_hrefs = []
-                except PlaywrightError as exc:
-                    # Direct binary URL: goto raises "Download is
-                    # starting" before the screenshot runs. That's a
-                    # successful detection — fall through to the future
-                    # check.
-                    if "Download is starting" not in str(exc):
-                        raise
-
-                try:
-                    captured_download = await asyncio.wait_for(
-                        asyncio.shield(dl_info.value), timeout=0.1
-                    )
-                except asyncio.TimeoutError:
-                    captured_download = None
-
-                # Sentinel raise: short-circuits __aexit__'s blocking
-                # await on the future. Caught immediately below.
-                raise _SkipExpectDownload()
-        except _SkipExpectDownload:
-            pass
-        except PlaywrightTimeoutError as exc:
-            error = f"timeout after {timeout_ms}ms: {exc}"
-        except PlaywrightError as exc:
-            error = f"playwright error: {exc}"
-        except Exception as exc:  # noqa: BLE001
-            error = f"{type(exc).__name__}: {exc}"
-
-        if captured_download is not None:
-            downloads.append(
-                DownloadInfo(
-                    filename=captured_download.suggested_filename,
-                    url=captured_download.url,
-                    mime_type=None,
-                )
+            await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            await page.wait_for_timeout(settle_ms)
+            screenshot_bytes = await page.screenshot(type="png", full_page=False)
+            screenshot_b64 = base64.b64encode(screenshot_bytes).decode()
+            final_url = page.url
+            page_title = (await page.title())[:MAX_URL_CHARS]
+            raw_hrefs = await page.eval_on_selector_all(
+                "a[href]", "els => els.map(e => e.href)"
             )
-            asyncio.create_task(_silent_cancel(captured_download))
+        except PlaywrightTimeoutError:
+            error = "the page took too long to load"
+        except PlaywrightError as exc:
+            if "Download is starting" in str(exc):
+                await page.wait_for_timeout(200)  # let on_download run
+                error = "the link downloads a file instead of opening a page"
+            else:
+                logger.warning("could not open %s: %s", url, exc)
+                error = "the page could not be opened"
     finally:
         try:
             await context.close()
@@ -410,7 +348,6 @@ async def _capture_impl(
                 RequestInfo(
                     url=req_url,
                     resource_type=resource_type,
-                    status=response_statuses.get(req_url),
                 )
             )
 
@@ -422,26 +359,23 @@ async def _capture_impl(
             child_result=None,
         )
         for p in new_tab_pages
-        if p.url and p.url != "about:blank"
-    ]
+        if p.url.startswith(("http://", "https://"))
+    ][:MAX_POPUPS]
 
     if depth < MAX_POPUP_DEPTH:
-        for i, popup in enumerate(new_tab_popups):
-            popup_url = popup["url"]
-            if popup_url:
-                child = await _capture_impl(
-                    popup_url,
-                    depth=depth + 1,
-                    timeout_ms=timeout_ms,
-                    viewport=viewport,
-                    settle_ms=settle_ms,
-                )
-                new_tab_popups[i] = PopupInfo(
-                    url=popup_url,
-                    kind="new_tab",
-                    dialog_type=None,
-                    child_result=child,
-                )
+        # Check them at the same time, so popups can't add up to a long wait.
+        children = await asyncio.gather(*(
+            _capture_impl(
+                popup["url"],
+                depth=depth + 1,
+                timeout_ms=timeout_ms,
+                viewport=viewport,
+                settle_ms=settle_ms,
+            )
+            for popup in new_tab_popups
+        ))
+        for popup, child in zip(new_tab_popups, children):
+            popup["child_result"] = child
 
     external_domains = sorted(
         {
@@ -456,12 +390,13 @@ async def _capture_impl(
         suspicious_links,
         link_count_total,
         link_count_external,
-    ) = _build_link_lists(raw_hrefs, origin_host)
+    ) = _build_link_lists(raw_hrefs, urlparse(url).hostname or "")
 
     return SandboxResult(
         url=url,
         final_url=final_url,
-        redirect_chain=_collect_redirect_chain(response_urls),
+        address_checks=[_check_link(u) for u in dict.fromkeys([url, final_url])],
+        redirect_chain=redirect_chain,
         screenshot_b64=screenshot_b64,
         page_title=page_title,
         downloads_detected=downloads,
@@ -477,14 +412,6 @@ async def _capture_impl(
     )
 
 
-def _collect_redirect_chain(response_urls: list[str]) -> list[str]:
-    chain: list[str] = []
-    for url in response_urls:
-        if not chain or chain[-1] != url:
-            chain.append(url)
-    return chain
-
-
 def _is_ip_literal(host: str) -> bool:
     """Cheap IPv4 literal check (strips port if present)."""
     bare = host.split(":")[0]
@@ -495,6 +422,17 @@ def _is_ip_literal(host: str) -> bool:
         return all(0 <= int(p) <= 255 for p in parts)
     except ValueError:
         return False
+
+
+def _imitates_brand(label: str) -> bool:
+    """True for paypa1 or paypa1-login, but not for the real paypal."""
+    for word in label.split("-"):
+        fixed = word
+        for fake, real in _LOOKALIKES:
+            fixed = fixed.replace(fake, real)
+        if fixed != word and fixed in _BRAND_KEYWORDS:
+            return True
+    return False
 
 
 def _score_link_suspicion(url: str, host: str) -> tuple[int, list[str]]:
@@ -556,16 +494,18 @@ def _score_link_suspicion(url: str, host: str) -> tuple[int, list[str]]:
         score += min(15, 5 * phish_in_path)
         reasons.append("phish_keyword_in_path")
 
-    # Brand-in-subdomain: e.g. paypal.attacker.com — labels[:-2] is the
-    # rough subdomain portion (good enough for .com/.org/.net; fuzzy on
-    # multi-part TLDs like .co.uk, but acceptable for hackathon-grade
-    # heuristics).
-    if len(labels) >= 3:
-        for label in labels[:-2]:
-            if label in _BRAND_KEYWORDS:
-                score += 50
-                reasons.append(f"brand_in_subdomain:{label}")
-                break
+    if any(_imitates_brand(label) for label in labels):
+        score += 50
+        reasons.append("lookalike_brand")
+
+    # Brand in subdomain, as in paypal.attacker.com. Drop the registered name
+    # (attacker.com, or google.co.uk) and look at what is left.
+    is_two_part = len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in _SECOND_LEVEL
+    for label in labels[: -3 if is_two_part else -2]:
+        if label in _BRAND_KEYWORDS:
+            score += 50
+            reasons.append(f"brand_in_subdomain:{label}")
+            break
 
     if parsed.port and parsed.port not in (80, 443):
         score += 10
@@ -576,6 +516,14 @@ def _score_link_suspicion(url: str, host: str) -> tuple[int, list[str]]:
         reasons.append("heavy_url_encoding")
 
     return min(score, 100), reasons
+
+
+def _check_link(url: str) -> LinkInfo:
+    host = (urlparse(url).hostname or "").lower()
+    score, reasons = _score_link_suspicion(url, host)
+    return LinkInfo(
+        url=url[:MAX_URL_CHARS], host=host, suspicion_score=score, reasons=reasons
+    )
 
 
 def _build_link_lists(
@@ -602,19 +550,12 @@ def _build_link_lists(
         seen.add(raw)
         total_unique += 1
 
-        host = (urlparse(raw).hostname or "").lower()
-        if not host or host == origin_lower:
-            continue
-
-        score, reasons = _score_link_suspicion(raw, host)
-        external_links.append(
-            LinkInfo(
-                url=raw,
-                host=host,
-                suspicion_score=score,
-                reasons=reasons,
-            )
-        )
+        try:
+            link = _check_link(raw)
+        except ValueError:
+            continue  # not a valid address, such as http://a:99999
+        if link["host"] and link["host"] != origin_lower:
+            external_links.append(link)
 
     external_links.sort(key=lambda li: (-li["suspicion_score"], li["url"]))
     targets = external_links[:MAX_LINK_TARGETS]
@@ -642,7 +583,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Capture a URL and emit a SandboxResult JSON on stdout. "
-            "Matches the wire format used by the future container runtime."
+            "Same output as the sandbox container."
         )
     )
     parser.add_argument("url", help="URL to capture.")
