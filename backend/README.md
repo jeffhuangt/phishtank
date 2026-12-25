@@ -1,24 +1,28 @@
 # Backend
 
-Python backend scaffold for PhishTank Sandbox.
+Python backend for PhishTank Sandbox.
 
 ## Purpose
 
-This service is intended to:
+This service:
 
-- Accept batched link analysis requests from the Chrome extension.
-- Orchestrate sandbox execution and AI reasoning.
-- Return a unified risk response per URL.
+- Accepts links to check from the Chrome extension.
+- Opens each link in a sandboxed browser, then asks two AI models about it.
+- Returns LOW, MEDIUM, HIGH or UNKNOWN. UNKNOWN means the check failed, and
+  never means safe.
 
 ## Structure
 
-- `src/main.py`: FastAPI app with `/health`, `POST /analyze-link`,
+- `src/main.py`: FastAPI app with `/health`, `POST /send-batch-links`
+  (used by the extension), `POST /analyze-link` (one link), `/analysis-status`,
   `GET /cache/stats`, `POST /cache/invalidate` routes.
 - `src/k2_client.py`: K2 Think V2 async client (chat + streaming).
 - `src/gemma_client.py`: Gemma vision async client (Google AI Studio).
 - `src/sandbox.py`: Playwright headless-Chromium capture (screenshot +
   redirect chain, popups, downloads, network, external domains, link
   enumeration with URL-string suspicion scoring).
+- `src/safe_proxy.py`: Small SOCKS5 proxy that every browser connection goes
+  through. It refuses private and local addresses.
 - `src/worker.py`: One-shot container entrypoint. Receives a URL on
   argv, calls `sandbox.capture()`, prints the `SandboxResult` JSON
   on stdout. Used as the `Dockerfile` `ENTRYPOINT`.
@@ -31,7 +35,7 @@ This service is intended to:
 - `setup.sh`: host bootstrap for Docker + gVisor on Linux/WSL.
 - `src/orchestrator.py`: Glue that runs the Gemma -> K2 pipeline and
   returns a unified risk response.
-- `tests/`: backend test scaffold.
+- `tests/`: run with `python -m pytest`. The sandbox tests open a real browser.
 - `.env.example`: environment variable template for local setup.
 
 ## Sandbox backend (pluggable)
@@ -44,8 +48,19 @@ backend's problem.
 
 | `SANDBOX_BACKEND` | What runs | Host isolation |
 |---|---|---|
-| `inprocess` (default) | `sandbox.capture()` in the FastAPI process | Chromium renderer sandbox + per-request `BrowserContext` only |
-| `docker` | `docker run --rm [--runtime=runsc] safe-link-worker <url>` | Linux namespaces + cgroups + dropped caps + read-only rootfs + (with gVisor) syscall mediation |
+| `inprocess` (default) | `sandbox.capture()` in the FastAPI process | Chromium's own sandbox + a fresh `BrowserContext` per request |
+| `docker` | `docker run --rm [--runtime=runsc] safe-link-worker <url>` | Linux namespaces + cgroups + dropped caps + read-only rootfs + (with gVisor) syscall mediation. Chromium's own sandbox is off here, because it can't start without those caps |
+
+Both have been tested on macOS with Docker Desktop. **gVisor has not been
+tested**: it needs a Linux host set up with `setup.sh`.
+
+### Blocking private addresses
+
+A link could point at `localhost` or a device on the local network, and the
+screenshot would expose it. So only `http` and `https` links are accepted, and
+the browser can only connect through `safe_proxy.py`. The proxy looks up each
+host, refuses private addresses, and connects to the exact address it checked.
+This also covers redirects, images and popups.
 
 Switching is one env var. Same wire format (`SandboxResult` JSON),
 same orchestrator, same downstream Gemma -> K2. To add a different
@@ -73,7 +88,7 @@ Defaults are deliberately strict; override per env var as needed:
 |---|---|---|
 | `SANDBOX_IMAGE` | `safe-link-worker` | Container image tag |
 | `USE_RUNSC` | `0` | Add `--runtime=runsc` (gVisor); flip to `1` after `setup.sh` registers runsc in `/etc/docker/daemon.json` |
-| `SANDBOX_TIMEOUT_S` | `30` | Wall-clock cap per request |
+| `SANDBOX_TIMEOUT_S` | `40` | Wall-clock cap per request |
 | `DOCKER_PATH` | autodetect | Override docker binary location |
 | `SANDBOX_NETWORK` | unset | Docker network name (use a restrictive bridge net to block LAN egress) |
 | `SANDBOX_MEMORY` | `1g` | cgroup memory cap |
@@ -128,7 +143,7 @@ inside `cache.AnalysisCache` for a Redis-backed implementation; the
    macOS use Docker Desktop directly; setup.sh is not needed there.
    Not needed at all for in-process Playwright dev.
 
-## Run (placeholder app)
+## Run
 
 ```bash
 uvicorn main:app --reload --app-dir src
@@ -136,7 +151,8 @@ uvicorn main:app --reload --app-dir src
 
 ## Current Extension Payload
 
-The extension now sends a hybrid payload to `POST /analyze-links`:
+The extension sends this to `POST /send-batch-links`. Only `links` is used for
+the verdict today:
 
 - `page_url`: current page URL
 - `links`: discovered links (`url`, `text`)
@@ -147,7 +163,7 @@ The extension now sends a hybrid payload to `POST /analyze-links`:
 Example request:
 
 ```bash
-curl -X POST "http://127.0.0.1:8000/analyze-links" \
+curl -X POST "http://127.0.0.1:8000/send-batch-links" \
   -H "Content-Type: application/json" \
   -d '{
     "page_url": "https://example.com",
@@ -219,11 +235,13 @@ print(result.content)
 4. The orchestrator returns a unified `UnifiedRiskResponse`
    (`risk`, `score`, `explanation`, `key_signals`, `gemma_vision`).
 
-Future work: moving Playwright into a per-request Docker + gVisor
-container (`Dockerfile` and `setup.sh` already in place; flip
-`SANDBOX_BACKEND=docker` and `DockerBackend` will spawn the container
-per request instead of running Playwright in-process). The capture API
-and the orchestrator stay the same when that lands.
+## Known limits
+
+- Accuracy has not been measured on a labeled set of safe and phishing pages.
+- Checking a link really visits it, so a one-click link such as "unsubscribe"
+  could be triggered.
+- A site can notice the sandbox and show it a harmless page.
+- The verdict comes from AI models, which a hostile page may try to manipulate.
 
 ## Gemma 4 Vision Client
 
@@ -357,14 +375,11 @@ python src/sandbox.py https://example.com --out /tmp/out.png
 ### Use it from Python
 
 ```python
-from sandbox import capture, capture_screenshot, shutdown_browser
+from sandbox import capture, shutdown_browser
 
 # rich result (preferred)
 result = await capture("https://example.com")
 print(result["redirect_chain"], result["external_domains"])
-
-# screenshot bytes only (back-compat)
-png = await capture_screenshot("https://example.com")
 
 await shutdown_browser()  # only on app shutdown
 ```

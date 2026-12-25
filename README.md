@@ -4,8 +4,8 @@ Phishtank is an AI phishing detection extension made in 36 hours for Hacktech. C
 
 This repository is split into two sections:
 
-- `backend/`: Python backend scaffold (FastAPI-oriented) configured via `pyproject.toml`
-- `frontend/`: Chrome Extension (Manifest V3) scaffold using TypeScript + Node.js
+- `backend/`: Python backend (FastAPI)
+- `frontend/`: Chrome extension (Manifest V3) using TypeScript + Node.js
 
 ## Project Context
 
