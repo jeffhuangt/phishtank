@@ -5,7 +5,7 @@ Thin async wrapper around Google's Generative Language API for the Gemma
 model family. Designed as the vision-preprocessing stage in the
 PhishTank pipeline:
 
-    Playwright screenshot  ->  GemmaClient.score_screenshot  ->  K2 V2
+    Playwright screenshot  ->  GemmaClient.score_screenshot  ->  K2 V2  ->  GemmaClient.ask
 
 API shape (Google AI Studio):
     POST https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent

@@ -185,9 +185,9 @@ curl -X POST "http://127.0.0.1:8000/send-batch-links" \
 
 ## K2 Think V2 (optional second stage)
 
-By default one Gemma request makes the verdict. With `USE_K2=1`, Gemma only
-scores the screenshot and K2 makes the final verdict, as in the original
-hackathon version.
+By default one Gemma request makes the verdict. With `USE_K2=1`, Gemma
+scores the screenshot, K2 gives a second opinion, and Gemma makes the final
+verdict.
 
 `src/k2_client.py` is an async wrapper around the official K2 Think V2 chat
 completions endpoint:
@@ -234,7 +234,8 @@ print(result.content)
    `SandboxResult` with the screenshot plus redirect chain, popups,
    downloads, network requests, and external domains.
 2. Gemma 4 judges the screenshot, URL and trimmed sandbox signals together
-   (`src/gemma_client.py`). With `USE_K2=1`, K2 makes the final verdict.
+   (`src/gemma_client.py`). With `USE_K2=1`, K2 gives a second
+   opinion before Gemma's final verdict.
 3. The orchestrator returns a unified `UnifiedRiskResponse`
    (`risk`, `score`, `explanation`, `key_signals`, `gemma_vision`).
 

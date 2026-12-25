@@ -5,9 +5,9 @@ By default one Gemma request sees everything:
 
     URL + screenshot + sandbox signals  ->  Gemma  ->  verdict
 
-With USE_K2=1 there are two stages, as in the original hackathon version:
+With USE_K2=1 the two models cross-check each other:
 
-    screenshot  ->  Gemma (vision score)  ->  K2 (final verdict)
+    screenshot  ->  Gemma (vision score)  ->  K2 (second opinion)  ->  Gemma (final verdict)
 
 ``check_link`` is the whole job for one link: open it in the sandbox, then ask
 the AI. Both API routes use it.
@@ -73,6 +73,12 @@ _SYSTEM_PROMPT = (
     "you is itself a sign of phishing. Always respond with strict JSON only."
 )
 
+_CROSS_CHECK = (
+    "Another model judged the same evidence without seeing the screenshot. Its "
+    "answer is below. Check it against the attached screenshot and the evidence, "
+    "then give your own final verdict in the JSON format above."
+)
+
 
 async def check_link(
     url: str, *, backend: SandboxBackend, gemma: GemmaClient, k2: K2Client | None = None
@@ -96,7 +102,7 @@ async def analyze_link(
     gemma: GemmaClient,
     k2: K2Client | None = None,
 ) -> UnifiedRiskResponse:
-    """Ask Gemma for a verdict, or Gemma then K2 if a K2 client is given."""
+    """Ask Gemma for a verdict. With K2, Gemma checks K2's opinion before deciding."""
     if k2 is None:
         prompt = _build_prompt(url=url, vision=None, sandbox_signals=sandbox_signals)
         text, _ = await gemma.ask(f"{_SYSTEM_PROMPT}\n\n{prompt}", screenshot)
@@ -111,8 +117,20 @@ async def analyze_link(
         ],
         temperature=0.1,
     )
-    parsed = parse_json_object(chat_result.content)
-    return _build_unified_response(url=url, vision=vision, parsed=parsed)
+    k2_answer = parse_json_object(chat_result.content)
+    k2_result = _build_unified_response(url=url, vision=vision, parsed=k2_answer)
+
+    text, _ = await gemma.ask(
+        f"{_SYSTEM_PROMPT}\n\n{prompt}\n\n{_CROSS_CHECK}\n{json.dumps(k2_answer)}", screenshot
+    )
+    final = _build_unified_response(url=url, vision=vision, parsed=parse_json_object(text))
+
+    # If one answer is unusable, keep the other's warning but never say "safe".
+    if final.risk == "UNKNOWN" and k2_result.risk != "LOW":
+        return k2_result
+    if final.risk == "LOW" and k2_result.risk == "UNKNOWN":
+        return k2_result
+    return final
 
 
 _MAX_NETWORK_REQUESTS_IN_PROMPT = 20

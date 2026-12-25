@@ -20,14 +20,16 @@ def reply(score, risk=None):
 
 
 class FakeGemma:
-    def __init__(self, text):
+    def __init__(self, text, final=None):
         self.text = text
+        self.final = text if final is None else final  # the reply after K2
 
     async def score_screenshot(self, image, *, url=None):
         return _build_score(parse_json_object(self.text), raw={})
 
     async def ask(self, prompt, image):
-        return self.text, {}
+        self.prompt = prompt
+        return self.final, {}
 
 
 class FakeK2:
@@ -42,9 +44,10 @@ async def working_sandbox(url):
     return {"url": url, "screenshot_b64": "aW1n"}
 
 
-def analyze(gemma_text, k2_text=None):
+def analyze(gemma_text, k2_text=None, final=None):
     k2 = None if k2_text is None else FakeK2(k2_text)
-    return asyncio.run(analyze_link(URL, b"img", gemma=FakeGemma(gemma_text), k2=k2))
+    gemma = FakeGemma(gemma_text, final)
+    return asyncio.run(analyze_link(URL, b"img", gemma=gemma, k2=k2))
 
 
 @pytest.mark.parametrize("gemma_text, expected", [
@@ -66,26 +69,36 @@ def test_verdict_with_gemma_only(gemma_text, expected):
     assert result.explanation
 
 
-@pytest.mark.parametrize("gemma_text, k2_text, expected", [
-    (reply(5), reply(5, "LOW"), "LOW"),
-    (reply(80), reply(85, "HIGH"), "HIGH"),
-    # Missing a reply: "safe" becomes UNKNOWN, but a warning is kept.
-    (GARBAGE, GARBAGE, "UNKNOWN"),
-    (GARBAGE, reply(5, "LOW"), "UNKNOWN"),
-    (reply(5), GARBAGE, "UNKNOWN"),
-    (reply(5), reply(None, "LOW"), "UNKNOWN"),
-    (reply(5), "", "UNKNOWN"),
-    (GARBAGE, reply(85, "HIGH"), "HIGH"),
-    (reply(80), GARBAGE, "HIGH"),
-    (reply(5), '{"score": Infinity}', "UNKNOWN"),
-    # K2 contradicts itself: believe the more serious half.
-    (reply(5), reply(85, "LOW"), "HIGH"),
-    (reply(5), reply(5, "HIGH"), "HIGH"),
+@pytest.mark.parametrize("gemma_text, k2_text, final, expected", [
+    (reply(5), reply(5, "LOW"), reply(5, "LOW"), "LOW"),
+    (reply(80), reply(85, "HIGH"), reply(90, "HIGH"), "HIGH"),
+    # They disagree: Gemma has the last word.
+    (reply(5), reply(85, "HIGH"), reply(10, "LOW"), "LOW"),
+    (reply(5), reply(5, "LOW"), reply(85, "HIGH"), "HIGH"),
+    (reply(5), reply(5, "LOW"), reply(85, "LOW"), "HIGH"),
+    # A reply is missing: "safe" becomes UNKNOWN, but a warning is kept.
+    (GARBAGE, GARBAGE, GARBAGE, "UNKNOWN"),
+    (GARBAGE, reply(5, "LOW"), reply(5, "LOW"), "UNKNOWN"),
+    (reply(5), GARBAGE, reply(5, "LOW"), "UNKNOWN"),
+    (reply(5), "", reply(5, "LOW"), "UNKNOWN"),
+    (reply(5), reply(None, "LOW"), reply(5, "LOW"), "UNKNOWN"),
+    (reply(5), '{"score": Infinity}', reply(5, "LOW"), "UNKNOWN"),
+    (reply(5), reply(5, "LOW"), GARBAGE, "UNKNOWN"),
+    (reply(5), reply(85, "HIGH"), GARBAGE, "HIGH"),
+    (reply(5), GARBAGE, reply(85, "HIGH"), "HIGH"),
+    (reply(80), GARBAGE, GARBAGE, "HIGH"),
 ])
-def test_verdict_with_k2(gemma_text, k2_text, expected):
-    result = analyze(gemma_text, k2_text)
+def test_verdict_with_k2(gemma_text, k2_text, final, expected):
+    result = analyze(gemma_text, k2_text, final)
     assert result.risk == expected
     assert result.explanation
+
+
+def test_gemma_sees_k2s_answer_before_deciding():
+    gemma = FakeGemma(reply(5))
+    k2 = FakeK2(json.dumps({"risk": "HIGH", "score": 85, "explanation": "K2 says fake bank"}))
+    asyncio.run(analyze_link(URL, b"img", gemma=gemma, k2=k2))
+    assert "K2 says fake bank" in gemma.prompt
 
 
 def run_twice(sandbox, gemma_text):
