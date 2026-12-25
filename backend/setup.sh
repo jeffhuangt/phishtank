@@ -43,7 +43,8 @@ sudo mv runsc containerd-shim-runsc-v1 /usr/local/bin
 echo "Configuring Docker runtimes..."
 sudo mkdir -p /etc/docker
 DAEMON_JSON=/etc/docker/daemon.json
-if [ -f "$DAEMON_JSON" ] && command -v jq >/dev/null 2>&1; then
+if [ -f "$DAEMON_JSON" ]; then
+  command -v jq >/dev/null 2>&1 || sudo apt-get install -y jq
   TMP=$(mktemp)
   sudo jq '.runtimes.runsc = {"path": "/usr/local/bin/runsc"}' "$DAEMON_JSON" > "$TMP"
   sudo mv "$TMP" "$DAEMON_JSON"

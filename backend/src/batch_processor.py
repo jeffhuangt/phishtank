@@ -7,7 +7,6 @@ is never interrupted by a single bad URL.
 from __future__ import annotations
 
 import asyncio
-import base64
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
@@ -15,13 +14,13 @@ from typing import Any
 from cache import AnalysisCache, canonicalize_url
 from gemma_client import GemmaClient
 from k2_client import K2Client
-from orchestrator import analyze_link
+from orchestrator import UNKNOWN_EXPLANATION, check_link
 from sandbox import CaptureError
 from sandbox_backend import SandboxBackend
 
 logger = logging.getLogger(__name__)
 
-MAX_CONCURRENT = 5  # matches sandbox.py MAX_CONCURRENT_BROWSERS
+MAX_CONCURRENT = 5  # links checked at once, per request
 
 
 async def process_links_stream(
@@ -34,8 +33,7 @@ async def process_links_stream(
 ) -> AsyncIterator[dict[str, Any]]:
     """Process each URL through Playwright -> Gemma -> K2.
 
-    Yields one result dict as each URL finishes. Concurrent load is capped at
-    MAX_CONCURRENT to match the Playwright browser semaphore in sandbox.py.
+    Yields one result dict as each URL finishes.
     """
     if not urls:
         return
@@ -50,31 +48,7 @@ async def process_links_stream(
                 key = canonicalize_url(url)
 
                 async def factory() -> dict[str, Any]:
-                    try:
-                        sandbox_result = await backend(url)
-                    except CaptureError as exc:
-                        logger.warning("capture failed %s: %s", url, exc)
-                        return _error_result(url, str(exc))
-
-                    encoded = sandbox_result.get("screenshot_b64")
-                    if not encoded:
-                        err = sandbox_result.get("error") or f"no screenshot for {url}"
-                        logger.warning("no screenshot %s: %s", url, err)
-                        return _error_result(url, err)
-
-                    screenshot = base64.b64decode(encoded)
-                    sandbox_signals = {
-                        k: v for k, v in sandbox_result.items() if k != "screenshot_b64"
-                    }
-
-                    analyzed = await analyze_link(
-                        url=url,
-                        screenshot=screenshot,
-                        sandbox_signals=sandbox_signals,
-                        gemma=gemma,
-                        k2=k2,
-                    )
-                    return analyzed.to_dict()
+                    return await check_link(url, backend=backend, gemma=gemma, k2=k2)
 
                 result, status = await cache.get_or_compute(key, factory)
                 logger.info(
@@ -84,9 +58,13 @@ async def process_links_stream(
         except asyncio.CancelledError:
             result = _error_result(url, "cancelled")
             raise
-        except Exception as exc:  # noqa: BLE001
-            logger.error("pipeline error for %s: %s", url, exc)
+        except CaptureError as exc:
+            logger.warning("capture failed %s: %s", url, exc)
             result = _error_result(url, str(exc))
+        except Exception as exc:  # noqa: BLE001
+            # Details go to the log, not to the user.
+            logger.error("pipeline error for %s: %r", url, exc)
+            result = _error_result(url, "something went wrong during the check")
         finally:
             await queue.put(result)
 
@@ -103,7 +81,7 @@ def _error_result(url: str, reason: str) -> dict[str, Any]:
         "url": url,
         "risk": "UNKNOWN",
         "score": 0,
-        "explanation": reason,
+        "explanation": f"{UNKNOWN_EXPLANATION} Reason: {reason}.",
         "key_signals": [],
         "error": reason,
     }

@@ -33,7 +33,7 @@ from urllib.parse import urlparse, urlunparse
 def canonicalize_url(url: str) -> str:
     """Stable cache key.
 
-    Lowercases scheme + host, strips default ports and the URL fragment,
+    Lowercases scheme + host, strips default ports, logins and the fragment,
     leaves path / query untouched (paths are case-sensitive on most
     servers and query params often matter for the verdict).
     """
@@ -44,13 +44,6 @@ def canonicalize_url(url: str) -> str:
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         port = None
     netloc = f"{host}:{port}" if port is not None else host
-    if parsed.username or parsed.password:
-        # Drop user-info from cache key; if a caller embeds credentials
-        # they should still hit the same cached verdict.
-        creds = parsed.username or ""
-        if parsed.password:
-            creds += f":{parsed.password}"
-        netloc = netloc.replace(f"{creds}@", "", 1)
     return urlunparse((scheme, netloc, parsed.path or "/", parsed.params, parsed.query, ""))
 
 
@@ -128,6 +121,7 @@ class AnalysisCache:
                 self._inflight.pop(key, None)
             if not fut.done():
                 fut.set_exception(exc)
+                fut.exception()  # stops a "never retrieved" warning if nobody waited
             raise
 
         async with self._lock:

@@ -16,7 +16,6 @@ Both the sandbox backend and the cache are pluggable. See
 """
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import os
@@ -26,7 +25,6 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, HttpUrl
 
@@ -34,7 +32,7 @@ from batch_processor import process_links_stream
 from cache import AnalysisCache, canonicalize_url
 from gemma_client import GemmaClient
 from k2_client import K2Client
-from orchestrator import analyze_link
+from orchestrator import check_link
 from sandbox import CaptureError
 from sandbox_backend import SandboxBackend, get_backend
 
@@ -48,7 +46,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     isolated = backend.name != "inprocess"
     logger.info("sandbox backend: %s (container isolation: %s)", backend.name, isolated)
     if not isolated:
-        logger.warning("running IN-PROCESS (no container isolation) — set SANDBOX_BACKEND=podman for production")
+        logger.warning("running IN-PROCESS (no container isolation) — set SANDBOX_BACKEND=docker for real use")
 
     cache = AnalysisCache(
         max_entries=int(os.getenv("ANALYSIS_CACHE_MAX", "10000")),
@@ -68,13 +66,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="PhishTank Backend", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# No CORS headers on purpose. The extension doesn't need them, and without them
+# other websites can't use this server from someone's browser.
 
 
 @app.middleware("http")
@@ -93,21 +86,14 @@ class LinkInput(BaseModel):
 
 class AnalyzeLinksRequest(BaseModel):
     page_url: HttpUrl
-    links: list[LinkInput]
+    links: list[LinkInput] = Field(max_length=500)  # same cap as the extension
     dom_signals: dict | None = None
     sanitized_html_excerpt: str | None = None
     content_hash_hint: str | None = None
 
 
 class AnalyzeLinkRequest(BaseModel):
-    url: str = Field(..., description="The URL to capture and analyze.")
-    sandbox_signals: dict[str, Any] | None = Field(
-        default=None,
-        description=(
-            "Optional caller-provided sandbox signals. Merged on top of "
-            "anything the sandbox backend produces."
-        ),
-    )
+    url: HttpUrl = Field(..., description="The URL to capture and analyze.")
     force_refresh: bool = Field(
         default=False,
         description="If true, bypass the analysis cache and re-run the pipeline.",
@@ -115,7 +101,7 @@ class AnalyzeLinkRequest(BaseModel):
 
 
 class InvalidateRequest(BaseModel):
-    url: str
+    url: HttpUrl
 
 
 _gemma_client: GemmaClient | None = None
@@ -181,21 +167,15 @@ def cache_stats() -> dict[str, Any]:
 @app.post("/cache/invalidate")
 def cache_invalidate(payload: InvalidateRequest) -> dict[str, Any]:
     cache: AnalysisCache = app.state.cache
-    key = canonicalize_url(payload.url)
+    key = canonicalize_url(str(payload.url))
     return {"invalidated": cache.invalidate(key), "key": key}
 
 
 @app.post("/send-batch-links")
 async def send_batch_links(payload: AnalyzeLinksRequest) -> StreamingResponse:
-    logger.info("=== /send-batch-links received ===")
-    logger.info("  page_url=%s", payload.page_url)
-    logger.info("  link_count=%d  unique=%d", len(payload.links), len(set(str(l.url) for l in payload.links)))
-    logger.info("  dom_signals=%s", payload.dom_signals)
-    logger.info("  html_chars=%d  content_hash_hint=%s", len(payload.sanitized_html_excerpt or ""), payload.content_hash_hint)
-    for i, link in enumerate(payload.links):
-        logger.info("  [%d] url=%s  text=%r", i, link.url, link.text)
-
     unique_urls = list(dict.fromkeys(str(link.url) for link in payload.links))
+    # Count only: the links on a page can contain private tokens.
+    logger.info("checking %d links", len(unique_urls))
 
     try:
         gemma = _get_gemma_client()
@@ -240,44 +220,20 @@ async def analyze_link_route(payload: AnalyzeLinkRequest) -> dict[str, Any]:
 
     backend: SandboxBackend = app.state.sandbox_backend
     cache: AnalysisCache = app.state.cache
-    key = canonicalize_url(payload.url)
+    url = str(payload.url)
+    key = canonicalize_url(url)
 
     if payload.force_refresh:
         cache.invalidate(key)
 
     async def factory() -> dict[str, Any]:
-        try:
-            sandbox_result = await backend(payload.url)
-        except CaptureError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-        encoded = sandbox_result.get("screenshot_b64")
-        if not encoded:
-            raise HTTPException(
-                status_code=502,
-                detail=sandbox_result.get("error")
-                or f"sandbox produced no screenshot for {payload.url}",
-            )
-        screenshot = base64.b64decode(encoded)
-
-        sandbox_signals: dict[str, Any] = {
-            k: v for k, v in sandbox_result.items() if k != "screenshot_b64"
-        }
-        if payload.sandbox_signals:
-            sandbox_signals.update(payload.sandbox_signals)
-
-        analyzed = await analyze_link(
-            url=payload.url,
-            screenshot=screenshot,
-            sandbox_signals=sandbox_signals,
-            gemma=gemma,
-            k2=k2,
-        )
-        return analyzed.to_dict()
+        return await check_link(url, backend=backend, gemma=gemma, k2=k2)
 
     _increment_active_analysis_jobs()
     try:
         result, status = await cache.get_or_compute(key, factory)
         return {**result, "_cache": status, "_cache_key": key}
+    except CaptureError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     finally:
         _decrement_active_analysis_jobs()

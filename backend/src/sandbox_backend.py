@@ -10,8 +10,8 @@ or the orchestrator.
 Backends shipped:
 
 * ``InProcessBackend`` — calls ``sandbox.capture()`` directly. Fast,
-  no extra dependencies, **no host isolation**. Fine for local dev
-  and for capturing URLs you already trust.
+  no extra dependencies. Chromium's own sandbox is the only isolation, so
+  use it for local development.
 
 * ``DockerBackend`` — runs the sandbox image in a fresh Docker
   container per request, optionally under gVisor (``--runtime=runsc``,
@@ -31,16 +31,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import shutil
+import uuid
 from typing import Protocol, runtime_checkable
 
 from sandbox import (
+    MAX_CONCURRENT_BROWSERS,
     CaptureError,
     SandboxResult,
     capture as inprocess_capture,
     shutdown_browser,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -100,10 +105,11 @@ class DockerBackend:
         self.pids_limit = pids_limit
         self.tmpfs_size = tmpfs_size
         self.network = network
+        self._slots = asyncio.Semaphore(MAX_CONCURRENT_BROWSERS)
 
-    def _build_cmd(self, url: str) -> list[str]:
+    def _build_cmd(self, url: str, name: str) -> list[str]:
         cmd: list[str] = [
-            self.docker_path, "run", "--rm",
+            self.docker_path, "run", "--rm", f"--name={name}",
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
@@ -120,7 +126,21 @@ class DockerBackend:
         return cmd
 
     async def __call__(self, url: str) -> SandboxResult:
-        cmd = self._build_cmd(url)
+        async with self._slots:
+            return await self._run(url)
+
+    async def _remove(self, name: str) -> None:
+        """Killing `docker run` leaves the container going, so remove it by name."""
+        proc = await asyncio.create_subprocess_exec(
+            self.docker_path, "rm", "--force", name,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.wait()
+
+    async def _run(self, url: str) -> SandboxResult:
+        name = f"phishtank-{uuid.uuid4().hex}"
+        cmd = self._build_cmd(url, name)
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -139,15 +159,13 @@ class DockerBackend:
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
-            raise CaptureError(
-                f"sandbox container timeout after {self.timeout_s}s for {url}"
-            )
+            await self._remove(name)
+            raise CaptureError("the page took too long to check") from None
 
         if proc.returncode != 0:
             tail = stderr.decode(errors="replace")[-500:].strip()
-            raise CaptureError(
-                f"docker exit {proc.returncode} for {url}: {tail}"
-            )
+            logger.error("docker exit %s for %s: %s", proc.returncode, url, tail)
+            raise CaptureError("the sandbox could not check the page")
 
         try:
             parsed = json.loads(stdout)
@@ -173,7 +191,7 @@ def get_backend() -> SandboxBackend:
     Env vars (DockerBackend only):
       * ``SANDBOX_IMAGE`` — image tag, default ``safe-link-worker``
       * ``USE_RUNSC`` — ``1`` to add ``--runtime=runsc`` (gVisor)
-      * ``SANDBOX_TIMEOUT_S`` — wall-clock cap, default 30s
+      * ``SANDBOX_TIMEOUT_S`` — wall-clock cap, default 40s
       * ``DOCKER_PATH`` — override docker binary location
       * ``SANDBOX_NETWORK`` — Docker network name (e.g. ``sandbox-egress``)
       * ``SANDBOX_MEMORY``, ``SANDBOX_CPUS``, ``SANDBOX_PIDS_LIMIT``,
@@ -192,7 +210,7 @@ def get_backend() -> SandboxBackend:
         return DockerBackend(
             image=os.getenv("SANDBOX_IMAGE", "safe-link-worker"),
             use_runsc=os.getenv("USE_RUNSC", "0") == "1",
-            timeout_s=float(os.getenv("SANDBOX_TIMEOUT_S", "30")),
+            timeout_s=float(os.getenv("SANDBOX_TIMEOUT_S", "40")),
             docker_path=os.getenv("DOCKER_PATH", shutil.which("docker") or "docker"),
             memory=os.getenv("SANDBOX_MEMORY", "1g"),
             cpus=os.getenv("SANDBOX_CPUS", "1.0"),

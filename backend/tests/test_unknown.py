@@ -56,6 +56,9 @@ def analyze(gemma_text, k2_text):
     (GARBAGE, reply(85, "HIGH"), "HIGH"),
     (reply(80), GARBAGE, "HIGH"),
     (reply(5), '{"score": Infinity}', "UNKNOWN"),
+    # K2 contradicts itself: believe the more serious half.
+    (reply(5), reply(85, "LOW"), "HIGH"),
+    (reply(5), reply(5, "HIGH"), "HIGH"),
 ])
 def test_verdict(gemma_text, k2_text, expected):
     result = analyze(gemma_text, k2_text)
