@@ -1,4 +1,4 @@
-"""Batch link processor: runs URLs through Playwright -> Gemma -> K2 concurrently.
+"""Batch link processor: runs URLs through the sandbox and the AI concurrently.
 
 Yields one result dict per URL as each finishes (order not guaranteed).
 Errors per URL are returned as result dicts rather than raised so the stream
@@ -29,9 +29,9 @@ async def process_links_stream(
     backend: SandboxBackend,
     cache: AnalysisCache,
     gemma: GemmaClient,
-    k2: K2Client,
+    k2: K2Client | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
-    """Process each URL through Playwright -> Gemma -> K2.
+    """Process each URL through the sandbox and the AI.
 
     Yields one result dict as each URL finishes.
     """

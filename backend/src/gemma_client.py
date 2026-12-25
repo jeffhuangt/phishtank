@@ -134,15 +134,20 @@ class GemmaClient:
         extra_context: str | None = None,
     ) -> GemmaVisionScore:
         """Send a screenshot to Gemma and return a structured vision score."""
-        image_bytes, resolved_mime = _load_image(image, mime_type)
-        b64 = base64.b64encode(image_bytes).decode("ascii")
-
         prompt_parts = [_VISION_PROMPT]
         if url:
             prompt_parts.append(f"\nThe screenshot was captured from: {url}")
         if extra_context:
             prompt_parts.append(f"\nAdditional context:\n{extra_context}")
-        prompt = "".join(prompt_parts)
+        text, data = await self.ask("".join(prompt_parts), image, mime_type=mime_type)
+        return _build_score(_parse_json_object(text), raw=data)
+
+    async def ask(
+        self, prompt: str, image: ImageInput, *, mime_type: str | None = None
+    ) -> tuple[str, dict[str, Any]]:
+        """Send a prompt and an image. Returns Gemma's answer and the raw response."""
+        image_bytes, resolved_mime = _load_image(image, mime_type)
+        b64 = base64.b64encode(image_bytes).decode("ascii")
 
         payload: dict[str, Any] = {
             "contents": [
@@ -172,9 +177,7 @@ class GemmaClient:
             response.raise_for_status()
             data = response.json()
 
-        text = _extract_text(data)
-        parsed = _parse_json_object(text)
-        return _build_score(parsed, raw=data)
+        return _extract_text(data), data
 
 
 def _load_image(image: ImageInput, mime_type: str | None) -> tuple[bytes, str]:

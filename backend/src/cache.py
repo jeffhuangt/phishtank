@@ -2,8 +2,8 @@
 Analysis-result cache with single-flight coalescing.
 
 The browser-extension UX hits ``/analyze-link`` many times for the same URL
-(every link hover). We don't want each hover to re-spin Playwright + Gemma
-+ K2. Two layers solve that:
+(every link hover). We don't want each hover to re-spin the browser
+and the AI. Two layers solve that:
 
 * ``TTLCache`` keeps a bounded set of {canonical_url -> analyzed_result}
   with a per-entry TTL. Lazy expiry on access keeps the implementation

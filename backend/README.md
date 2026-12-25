@@ -7,7 +7,7 @@ Python backend for PhishTank Sandbox.
 This service:
 
 - Accepts links to check from the Chrome extension.
-- Opens each link in a sandboxed browser, then asks two AI models about it.
+- Opens each link in a sandboxed browser, then asks Gemma 4 about it.
 - Returns LOW, MEDIUM, HIGH or UNKNOWN. UNKNOWN means the check failed, and
   never means safe.
 
@@ -16,7 +16,7 @@ This service:
 - `src/main.py`: FastAPI app with `/health`, `POST /send-batch-links`
   (used by the extension), `POST /analyze-link` (one link), `/analysis-status`,
   `GET /cache/stats`, `POST /cache/invalidate` routes.
-- `src/k2_client.py`: K2 Think V2 async client (chat + streaming).
+- `src/k2_client.py`: K2 Think V2 async client. Optional, off unless `USE_K2=1`.
 - `src/gemma_client.py`: Gemma vision async client (Google AI Studio).
 - `src/sandbox.py`: Playwright headless-Chromium capture (screenshot +
   redirect chain, popups, downloads, network, external domains, link
@@ -33,7 +33,7 @@ This service:
 - `Dockerfile`: built on top of `mcr.microsoft.com/playwright/python:v1.58.0-noble`
   (Chromium pre-installed); image tag is `safe-link-worker`.
 - `setup.sh`: host bootstrap for Docker + gVisor on Linux/WSL.
-- `src/orchestrator.py`: Glue that runs the Gemma -> K2 pipeline and
+- `src/orchestrator.py`: Opens the link, asks the AI, and
   returns a unified risk response.
 - `tests/`: run with `python -m pytest`. The sandbox tests open a real browser.
 - `.env.example`: environment variable template for local setup.
@@ -63,7 +63,7 @@ host, refuses private addresses, and connects to the exact address it checked.
 This also covers redirects, images and popups.
 
 Switching is one env var. Same wire format (`SandboxResult` JSON),
-same orchestrator, same downstream Gemma -> K2. To add a different
+same orchestrator, same AI step. To add a different
 isolation strategy later (long-running sandbox worker over HTTP,
 remote sandbox service, etc.), implement the ``SandboxBackend`` protocol
 in `src/sandbox_backend.py` and add it to ``get_backend()``.
@@ -137,7 +137,7 @@ inside `cache.AnalysisCache` for a Redis-backed implementation; the
    - `pip install -e ".[dev]"`
 3. Install the Chromium browser used by Playwright (one-time, ~170MB):
    - `playwright install chromium`
-4. Copy `.env.example` to `.env` and fill in `K2_API_KEY` and `GEMINI_API_KEY`.
+4. Copy `.env.example` to `.env` and fill in `GEMINI_API_KEY`.
 5. (Container host only, Linux/WSL) Install Docker + gVisor for the
    containerized sandbox: `chmod +x ./setup.sh && ./setup.sh`. On
    macOS use Docker Desktop directly; setup.sh is not needed there.
@@ -183,7 +183,11 @@ curl -X POST "http://127.0.0.1:8000/send-batch-links" \
   }'
 ```
 
-## K2 Think V2 Example Integration
+## K2 Think V2 (optional second stage)
+
+By default one Gemma request makes the verdict. With `USE_K2=1`, Gemma only
+scores the screenshot and K2 makes the final verdict, as in the original
+hackathon version.
 
 `src/k2_client.py` is an async wrapper around the official K2 Think V2 chat
 completions endpoint:
@@ -229,10 +233,9 @@ print(result.content)
 1. Playwright captures the URL (`src/sandbox.py`) — returns a rich
    `SandboxResult` with the screenshot plus redirect chain, popups,
    downloads, network requests, and external domains.
-2. Gemma 4 scores the screenshot (`src/gemma_client.py`).
-3. K2 V2 reasons over the URL, Gemma's findings, and the trimmed
-   sandbox signals (`src/k2_client.py`).
-4. The orchestrator returns a unified `UnifiedRiskResponse`
+2. Gemma 4 judges the screenshot, URL and trimmed sandbox signals together
+   (`src/gemma_client.py`). With `USE_K2=1`, K2 makes the final verdict.
+3. The orchestrator returns a unified `UnifiedRiskResponse`
    (`risk`, `score`, `explanation`, `key_signals`, `gemma_vision`).
 
 ## Known limits
@@ -247,7 +250,7 @@ print(result.content)
 
 `src/gemma_client.py` is an async wrapper around Google AI Studio's
 generateContent endpoint targeting **Gemma 4** (the MLH "Best Use of
-Gemma 4" prize model), used as the vision-preprocessing stage before K2:
+Gemma 4" prize model), used to judge each page:
 
 - Endpoint: `https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`
 - Default model: `gemma-4-26b-a4b-it` (Mixture-of-Experts variant)
@@ -331,7 +334,7 @@ Heuristics fired include: IP-literal hosts, `user@host` URL-trick,
 punycode / IDN homoglyphs, suspicious TLDs (`.tk`, `.xyz`, etc.),
 known URL shorteners, very long URLs, many subdomains, phish keywords
 in host or path, brand-in-subdomain (e.g. `paypal.attacker.com`),
-non-default ports, heavy URL encoding. K2 sees the full
+non-default ports, heavy URL encoding. the AI sees the full
 `suspicious_links` list and is told to weight it heavily — this catches
 pages whose own screenshot looks innocent but whose external links
 point to obvious phishing destinations.
@@ -363,7 +366,7 @@ playwright install chromium
 
 ### Smoke test from the CLI
 
-Verifies Playwright is installed correctly without involving Gemma / K2.
+Verifies Playwright is installed correctly without involving the AI.
 The CLI deliberately matches the wire format the future container will
 use: `SandboxResult` JSON on stdout, status messages on stderr.
 
@@ -384,16 +387,15 @@ print(result["redirect_chain"], result["external_domains"])
 await shutdown_browser()  # only on app shutdown
 ```
 
-## Orchestrator (Playwright -> Gemma -> K2)
+## Orchestrator (Playwright -> Gemma)
 
 `src/orchestrator.py` exposes `analyze_link(url, screenshot, sandbox_signals=...)`
 which:
 
-1. Calls `GemmaClient.score_screenshot` to get a vision-only score and signals.
-2. Builds a K2 prompt that injects Gemma's findings and a trimmed view of the
-   sandbox signals (`network_requests` capped, `external_domains` summarized).
-3. Calls `K2Client.chat` and parses K2's JSON into a `UnifiedRiskResponse`
-   (`url`, `risk`, `score`, `explanation`, `key_signals`, `gemma_vision`).
+1. Builds a prompt from the URL and a trimmed view of the sandbox signals.
+2. Sends it to Gemma with the screenshot, in a single request.
+3. Parses the JSON reply into a `UnifiedRiskResponse` (`url`, `risk`, `score`,
+   `explanation`, `key_signals`, plus `gemma_vision` when `USE_K2=1`).
 
 ### Endpoint
 
@@ -415,11 +417,6 @@ Example response:
   "risk": "LOW",
   "score": 0,
   "explanation": "Plain example.com landing page with no risky elements.",
-  "key_signals": [],
-  "gemma_vision": {
-    "score": 0,
-    "summary": "Plain example.com landing page.",
-    "visual_signals": []
-  }
+  "key_signals": []
 }
 ```

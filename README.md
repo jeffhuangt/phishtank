@@ -9,13 +9,13 @@ This repository is split into two sections:
 
 ## Project Context
 
-PhishTank Sandbox analyzes links before users click them. The extension discovers links and requests analysis from the backend. The backend is intended to orchestrate sandbox execution and AI reasoning (including K2 Think V2 integration).
+PhishTank Sandbox analyzes links before users click them. The extension discovers links and requests analysis from the backend. The backend is intended to orchestrate sandbox execution and AI reasoning (Gemma 4, with K2 Think V2 as an optional second stage).
 
 ## Repository Layout
 
 - `backend/`
   - Python service scaffold
-  - K2 API call example template
+  - Optional K2 Think V2 client
 - `frontend/`
   - Chrome Extension scaffold (content/background/popup)
 

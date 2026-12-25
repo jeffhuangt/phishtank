@@ -1,7 +1,7 @@
 """
 Pluggable sandbox backend.
 
-The pipeline (FastAPI -> orchestrator -> Gemma -> K2) only needs one
+The pipeline (FastAPI -> orchestrator -> AI) only needs one
 thing from the sandbox layer: ``async (url) -> SandboxResult``. By
 hiding the implementation behind a small ``SandboxBackend`` protocol,
 we can swap the underlying isolation strategy without touching ``main.py``

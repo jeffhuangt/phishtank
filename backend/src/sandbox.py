@@ -71,7 +71,7 @@ _IMPORTANT_RESOURCE_TYPES = {"document", "script", "xhr", "fetch", "websocket"}
 
 # Heuristic word/host lists for cheap URL-string suspicion scoring.
 # These are deliberately small and conservative; misses are fine since
-# K2 sees the full link list and the visual evidence too.
+# the AI sees the full link list and the visual evidence too.
 _SUSPICIOUS_TLDS = frozenset({
     "tk", "ml", "ga", "cf", "gq",
     "top", "xyz", "click", "download", "zip", "loan", "men",

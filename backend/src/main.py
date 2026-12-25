@@ -5,7 +5,7 @@ The request path is intentionally thin:
     /analyze-link
         -> AnalysisCache.get_or_compute(canonical_url, factory)
               -> SandboxBackend(url)              # in-process or docker
-              -> orchestrator.analyze_link(...)   # Gemma -> K2
+              -> orchestrator.analyze_link(...)   # asks the AI
 
     /send-batch-links
         -> receives all links from the Chrome extension
@@ -134,8 +134,11 @@ def _get_gemma_client() -> GemmaClient:
     return _gemma_client
 
 
-def _get_k2_client() -> K2Client:
+def _get_k2_client() -> K2Client | None:
+    """K2 is an optional second stage, off unless USE_K2=1."""
     global _k2_client
+    if os.getenv("USE_K2", "0") != "1":
+        return None
     if _k2_client is None:
         _k2_client = K2Client()
     return _k2_client
@@ -207,7 +210,7 @@ async def send_batch_links(payload: AnalyzeLinksRequest) -> StreamingResponse:
 
 @app.post("/analyze-link")
 async def analyze_link_route(payload: AnalyzeLinkRequest) -> dict[str, Any]:
-    """Capture the URL via the active sandbox backend, then run Gemma -> K2.
+    """Capture the URL via the active sandbox backend, then ask the AI.
 
     Results are cached by canonicalized URL with single-flight coalescing
     so concurrent hovers on the same link only run the pipeline once.
