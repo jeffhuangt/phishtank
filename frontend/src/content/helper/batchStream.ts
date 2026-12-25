@@ -16,10 +16,6 @@ export type LinkAnalysisResult = {
   error?: string;
 };
 
-export function scoreToRating(score: number): number {
-  return Math.max(0, Math.min(100, Math.round(score)));
-}
-
 type IncomingMessage =
   | { type: "RESULT"; data: LinkAnalysisResult }
   | { type: "DONE" }

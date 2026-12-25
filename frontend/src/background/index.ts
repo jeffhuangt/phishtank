@@ -1,4 +1,4 @@
-import { getBackendAnalysisStatus, postAnalyzeLinks } from "./helper/apiClient";
+import { getBackendAnalysisStatus } from "./helper/apiClient";
 import { streamBatchToCallback, type StreamPayload } from "./helper/streamProxy";
 import type { BubbleState } from "../content/helper/uiConstants";
 
@@ -273,20 +273,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const text = error instanceof Error ? error.message : String(error);
         sendResponse({ ok: false, error: text });
       });
-    return true;
-  }
-
-  if (message?.type === "ANALYZE_LINKS") {
-    postAnalyzeLinks(message)
-      .then((data) => {
-        sendResponse({ ok: true, data });
-      })
-      .catch((error: unknown) => {
-        const messageText = error instanceof Error ? error.message : String(error);
-        sendResponse({ ok: false, error: messageText });
-      });
-
-    // Keep the response channel open for async fetch completion.
     return true;
   }
 

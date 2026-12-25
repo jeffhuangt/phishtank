@@ -1,6 +1,7 @@
 import { applyFeatureStateToAllLinks, applyFeatureStateToLink } from "./featureState";
 import { applyResultToLink } from "./applyResult";
 import { cancelHoverAnalysis, requestHoverAnalysis } from "./hoverAnalyzer";
+import { isWebLink } from "./linkScanner";
 import { hideTooltip, showTooltip } from "./tooltipController";
 import { RISK_ATTR, RISK_HIGH, TOOLTIP_ATTR } from "./uiConstants";
 import { showWarningModal } from "./warningModal";
@@ -53,6 +54,7 @@ function handleHoverLeave(link: HTMLAnchorElement): void {
 }
 
 function bindLinkInteractions(link: HTMLAnchorElement): void {
+  if (!isWebLink(link)) return;
   applyFeatureStateToLink(link);
   if (link.dataset.aiSafeTooltipBound === "true") {
     return;
