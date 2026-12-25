@@ -22,6 +22,7 @@ import argparse
 import asyncio
 import base64
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -48,6 +49,17 @@ DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
 DEFAULT_MODEL = "gemma-4-26b-a4b-it"
 
 ImageInput = bytes | str | Path
+
+# Google is often overloaded for a moment, so wait a little longer each time.
+OVERLOADED = {500, 503}
+RATE_LIMITED = 429  # we used up our requests for this minute; retrying makes it worse
+RETRY_WAITS_S = (1, 2, 4, 8)
+
+logger = logging.getLogger(__name__)
+
+
+class GemmaBusyError(Exception):
+    """Google is overloaded, or we hit our rate limit."""
 
 
 _VISION_PROMPT = """You are a security analyst examining a screenshot of a webpage that a user is about to visit.
@@ -140,7 +152,7 @@ class GemmaClient:
         if extra_context:
             prompt_parts.append(f"\nAdditional context:\n{extra_context}")
         text, data = await self.ask("".join(prompt_parts), image, mime_type=mime_type)
-        return _build_score(_parse_json_object(text), raw=data)
+        return _build_score(parse_json_object(text), raw=data)
 
     async def ask(
         self, prompt: str, image: ImageInput, *, mime_type: str | None = None
@@ -171,9 +183,16 @@ class GemmaClient:
         }
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(
-                self._endpoint, headers=self._headers, json=payload
-            )
+            for wait in (*RETRY_WAITS_S, None):
+                response = await client.post(
+                    self._endpoint, headers=self._headers, json=payload
+                )
+                if response.status_code not in {*OVERLOADED, RATE_LIMITED}:
+                    break
+                if wait is None or response.status_code == RATE_LIMITED:
+                    raise GemmaBusyError(f"HTTP {response.status_code}")
+                logger.warning("Gemma busy (%s), retrying", response.status_code)
+                await asyncio.sleep(wait)
             response.raise_for_status()
             data = response.json()
 
@@ -233,7 +252,7 @@ def _extract_text(data: dict[str, Any]) -> str:
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE | re.MULTILINE)
 
 
-def _parse_json_object(text: str) -> dict[str, Any]:
+def parse_json_object(text: str) -> dict[str, Any]:
     """Tolerantly parse a JSON object, stripping markdown fences if present."""
     if not text:
         return {}
@@ -249,6 +268,8 @@ def _parse_json_object(text: str) -> dict[str, Any]:
             obj = json.loads(match.group(0))
         except json.JSONDecodeError:
             return {}
+    if isinstance(obj, list) and len(obj) == 1:
+        obj = obj[0]  # Gemma sometimes wraps its answer in a list
     return obj if isinstance(obj, dict) else {}
 
 

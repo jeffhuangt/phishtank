@@ -17,11 +17,16 @@ from __future__ import annotations
 
 import base64
 import json
-import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from gemma_client import GemmaClient, GemmaVisionScore, ImageInput, read_score
+from gemma_client import (
+    GemmaClient,
+    GemmaVisionScore,
+    ImageInput,
+    parse_json_object,
+    read_score,
+)
 from k2_client import K2Client
 from sandbox import CaptureError
 from sandbox_backend import SandboxBackend
@@ -95,7 +100,7 @@ async def analyze_link(
     if k2 is None:
         prompt = _build_prompt(url=url, vision=None, sandbox_signals=sandbox_signals)
         text, _ = await gemma.ask(f"{_SYSTEM_PROMPT}\n\n{prompt}", screenshot)
-        return _build_unified_response(url=url, vision=None, parsed=_parse_json(text))
+        return _build_unified_response(url=url, vision=None, parsed=parse_json_object(text))
 
     vision = await gemma.score_screenshot(screenshot, url=url)
     prompt = _build_prompt(url=url, vision=vision, sandbox_signals=sandbox_signals)
@@ -106,7 +111,7 @@ async def analyze_link(
         ],
         temperature=0.1,
     )
-    parsed = _parse_json(chat_result.content)
+    parsed = parse_json_object(chat_result.content)
     return _build_unified_response(url=url, vision=vision, parsed=parsed)
 
 
@@ -221,27 +226,6 @@ looks innocent but links out to multiple suspicious destinations is a
 common phishing pattern and should be treated as MEDIUM or HIGH risk
 even if the screenshot looks clean.
 """
-
-
-_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE | re.MULTILINE)
-
-
-def _parse_json(text: str) -> dict[str, Any]:
-    """Tolerantly parse the AI's JSON output, stripping markdown fences if present."""
-    if not text:
-        return {}
-    cleaned = _FENCE_RE.sub("", text).strip()
-    try:
-        obj = json.loads(cleaned)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
-        if not match:
-            return {}
-        try:
-            obj = json.loads(match.group(0))
-        except json.JSONDecodeError:
-            return {}
-    return obj if isinstance(obj, dict) else {}
 
 
 def _build_unified_response(

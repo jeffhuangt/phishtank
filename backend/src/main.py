@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field, HttpUrl
 
 from batch_processor import process_links_stream
 from cache import AnalysisCache, canonicalize_url
-from gemma_client import GemmaClient
+from gemma_client import GemmaBusyError, GemmaClient
 from k2_client import K2Client
 from orchestrator import check_link
 from sandbox import CaptureError
@@ -238,5 +238,7 @@ async def analyze_link_route(payload: AnalyzeLinkRequest) -> dict[str, Any]:
         return {**result, "_cache": status, "_cache_key": key}
     except CaptureError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except GemmaBusyError as exc:
+        raise HTTPException(status_code=503, detail="the AI service is busy") from exc
     finally:
         _decrement_active_analysis_jobs()

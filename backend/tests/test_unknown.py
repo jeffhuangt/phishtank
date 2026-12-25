@@ -7,7 +7,7 @@ import pytest
 import main
 from batch_processor import process_links_stream
 from cache import AnalysisCache
-from gemma_client import _build_score, _parse_json_object
+from gemma_client import _build_score, parse_json_object
 from orchestrator import _build_prompt, analyze_link
 from sandbox import CaptureError
 
@@ -24,7 +24,7 @@ class FakeGemma:
         self.text = text
 
     async def score_screenshot(self, image, *, url=None):
-        return _build_score(_parse_json_object(self.text), raw={})
+        return _build_score(parse_json_object(self.text), raw={})
 
     async def ask(self, prompt, image):
         return self.text, {}
@@ -51,6 +51,9 @@ def analyze(gemma_text, k2_text=None):
     (reply(5, "LOW"), "LOW"),
     (reply(50, "MEDIUM"), "MEDIUM"),
     (reply(85, "HIGH"), "HIGH"),
+    (f"[{reply(5, 'LOW')}]", "LOW"),  # Gemma sometimes adds a list around it
+    (f"```json\n{reply(5, 'LOW')}\n```", "LOW"),
+    (f"[{reply(5, 'LOW')}, {reply(5, 'LOW')}]", "UNKNOWN"),
     (GARBAGE, "UNKNOWN"),
     ("", "UNKNOWN"),
     (reply(None, "LOW"), "UNKNOWN"),

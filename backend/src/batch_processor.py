@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from cache import AnalysisCache, canonicalize_url
-from gemma_client import GemmaClient
+from gemma_client import GemmaBusyError, GemmaClient
 from k2_client import K2Client
 from orchestrator import UNKNOWN_EXPLANATION, check_link
 from sandbox import CaptureError
@@ -61,6 +61,9 @@ async def process_links_stream(
         except CaptureError as exc:
             logger.warning("capture failed %s: %s", url, exc)
             result = _error_result(url, str(exc))
+        except GemmaBusyError as exc:
+            logger.warning("gave up on %s, Gemma is busy: %s", url, exc)
+            result = _error_result(url, "the AI service is busy, so try again soon")
         except Exception as exc:  # noqa: BLE001
             # Details go to the log, not to the user.
             logger.error("pipeline error for %s: %r", url, exc)
