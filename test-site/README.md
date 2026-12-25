@@ -13,6 +13,7 @@ python3 -m http.server 8765 --bind 127.0.0.1
 
 Open:
 
+- http://127.0.0.1:8765/demo.html — short demo: safe, phishing-style and blocked links
 - http://127.0.0.1:8765/ — index (links to all scenarios)
 - http://127.0.0.1:8765/dense-links.html — many links in a scrollable column
 - http://127.0.0.1:8765/deceptive-labels.html — urgent copy; all destinations benign
